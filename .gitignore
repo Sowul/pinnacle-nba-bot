@@ -8,6 +8,10 @@ __pycache__/
 
 # Distribution / packaging
 .Python
+.python-version.local
+.uv-cache/
+.venv/
+data/
 env/
 build/
 develop-eggs/
@@ -68,9 +72,6 @@ target/
 
 # IPython Notebook
 .ipynb_checkpoints
-
-# pyenv
-.python-version
 
 # celery beat schedule file
 celerybeat-schedule
