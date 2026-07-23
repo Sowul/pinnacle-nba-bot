@@ -14,6 +14,7 @@ from typing import Any
 import duckdb
 
 from nba_pipeline.models import (
+    VALID_SEASON_PHASES,
     VALID_STATUSES,
     CanonicalGame,
     ParseError,
@@ -42,6 +43,7 @@ _TABLE_FIELDS = {
         "retrieved_at_utc",
         "requested_date",
         "game_date",
+        "season_phase",
         "scheduled_start_utc",
         "time_precision",
         "source_status",
@@ -59,6 +61,7 @@ _TABLE_FIELDS = {
         "game_id",
         "league",
         "season_id",
+        "season_phase",
         "game_date",
         "scheduled_start_utc",
         "time_precision",
@@ -102,6 +105,7 @@ _TABLE_SCHEMAS = {
         retrieved_at_utc TIMESTAMPTZ NOT NULL,
         requested_date DATE NOT NULL,
         game_date DATE NOT NULL,
+        season_phase VARCHAR,
         scheduled_start_utc TIMESTAMPTZ,
         time_precision VARCHAR NOT NULL,
         source_status VARCHAR NOT NULL,
@@ -119,6 +123,7 @@ _TABLE_SCHEMAS = {
         game_id VARCHAR NOT NULL,
         league VARCHAR NOT NULL,
         season_id VARCHAR NOT NULL,
+        season_phase VARCHAR NOT NULL,
         game_date DATE NOT NULL,
         scheduled_start_utc TIMESTAMPTZ,
         time_precision VARCHAR NOT NULL,
@@ -244,6 +249,21 @@ def _reconcile(
                     right_value=f"{latest.away_franchise_id}@{latest.home_franchise_id}",
                 )
             )
+        phases = {item.season_phase for item in ordered}
+        if len(phases) != 1:
+            issues.append(
+                _issue(
+                    "ERROR",
+                    "espn_event_phase_changed",
+                    f"ESPN event {event_id} changed season phase",
+                    left=initial,
+                    right=latest,
+                    left_value=initial.season_phase,
+                    right_value=latest.season_phase,
+                )
+            )
+        if latest.season_phase is None:
+            raise ParseError(f"ESPN event {event_id} lacks a season phase")
         game_id = canonical_game_id(
             initial.game_date,
             initial.away_franchise_id,
@@ -255,6 +275,7 @@ def _reconcile(
                 game_id=game_id,
                 league="NBA",
                 season_id=season_id(latest.game_date),
+                season_phase=latest.season_phase,
                 game_date=latest.game_date,
                 scheduled_start_utc=latest.scheduled_start_utc,
                 time_precision=latest.time_precision,
@@ -471,6 +492,25 @@ def _sql_validation_issues(connection: duckdb.DuckDBPyConnection) -> list[Qualit
               )
             """,
             "Final game has a missing or negative score",
+        ),
+        (
+            "invalid_season_phase",
+            (
+                "SELECT game_id FROM games WHERE season_phase IS NULL OR season_phase NOT IN ("
+                + ", ".join(f"'{phase}'" for phase in sorted(VALID_SEASON_PHASES))
+                + ")"
+            ),
+            "Canonical game has an invalid season phase",
+        ),
+        (
+            "invalid_espn_season_phase",
+            (
+                "SELECT source_event_id FROM source_games "
+                "WHERE source = 'espn' AND (season_phase IS NULL OR season_phase NOT IN ("
+                + ", ".join(f"'{phase}'" for phase in sorted(VALID_SEASON_PHASES))
+                + "))"
+            ),
+            "ESPN source game has an invalid season phase",
         ),
         (
             "invalid_status",

@@ -34,6 +34,7 @@ def _espn(
     status_name: str = "STATUS_FINAL",
     state: str = "post",
     completed: bool = True,
+    season_type: int = 2,
     home_score: int | None = 125,
     away_score: int | None = 124,
 ) -> bytes:
@@ -42,7 +43,7 @@ def _espn(
             {
                 "id": event_id,
                 "date": start,
-                "season": {"year": 2026, "type": 2},
+                "season": {"year": 2026, "type": season_type},
                 "status": {
                     "type": {
                         "name": status_name,
@@ -145,7 +146,10 @@ def _current_game(data_dir: Path) -> tuple[Any, ...]:
     connection = duckdb.connect(":memory:")
     try:
         result = connection.execute(
-            "SELECT game_id, game_date, status, home_score, away_score FROM read_parquet(?)",
+            """
+            SELECT game_id, game_date, season_phase, status, home_score, away_score
+            FROM read_parquet(?)
+            """,
             [str(games)],
         ).fetchone()
         assert result is not None
@@ -169,6 +173,7 @@ def test_build_is_reconciled_idempotent_and_checkable(tmp_path: Path) -> None:
     assert _current_game(tmp_path) == (
         "nba:20251021:HOU@OKC",
         date(2025, 10, 21),
+        "regular",
         "final",
         125,
         124,
@@ -207,9 +212,10 @@ def test_reschedule_keeps_initial_canonical_identity(tmp_path: Path) -> None:
 
     rebuild_lake(tmp_path)
 
-    assert _current_game(tmp_path)[:3] == (
+    assert _current_game(tmp_path)[:4] == (
         "nba:20251021:HOU@OKC",
         date(2025, 10, 22),
+        "regular",
         "final",
     )
 
@@ -272,6 +278,30 @@ def test_espn_status_normalization_and_duplicate_raw_snapshot(tmp_path: Path) ->
     assert first.payload_path == duplicate.payload_path
     assert parse_espn(postponed)[0].status == "postponed"
     assert parse_espn(cancelled)[0].status == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("season_type", "expected_phase"),
+    [(1, "preseason"), (2, "regular"), (3, "playoffs"), (5, "play_in")],
+)
+def test_espn_season_phase(
+    tmp_path: Path,
+    season_type: int,
+    expected_phase: str,
+) -> None:
+    snapshot = store_raw_snapshot(
+        tmp_path,
+        "espn",
+        date(2025, 10, 21),
+        FetchResult(
+            "https://example.test",
+            200,
+            "application/json",
+            _espn(season_type=season_type),
+        ),
+    )
+
+    assert parse_espn(snapshot)[0].season_phase == expected_phase
 
 
 def test_all_current_team_aliases_and_eastern_date_boundary() -> None:

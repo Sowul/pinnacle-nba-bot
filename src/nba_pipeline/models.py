@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 LEAGUE_TZ = ZoneInfo("America/New_York")
 VALID_STATUSES = frozenset({"scheduled", "in_progress", "final", "postponed", "cancelled"})
+VALID_SEASON_PHASES = frozenset({"preseason", "regular", "play_in", "playoffs"})
+
+type SeasonPhase = Literal["preseason", "regular", "play_in", "playoffs"]
 
 _ESPN_ALIASES = {
     "ATL": "ATL",
@@ -121,6 +124,7 @@ class SourceGame:
     retrieved_at_utc: datetime
     requested_date: date
     game_date: date
+    season_phase: SeasonPhase | None
     scheduled_start_utc: datetime | None
     time_precision: str
     source_status: str
@@ -147,6 +151,7 @@ class CanonicalGame:
     game_id: str
     league: str
     season_id: str
+    season_phase: SeasonPhase
     game_date: date
     scheduled_start_utc: datetime | None
     time_precision: str

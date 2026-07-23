@@ -7,6 +7,14 @@ as the canonical source and Basketball Reference as an independent identity/fina
 check. Raw responses are preserved under `data/raw`; validated, sorted Parquet relations
 are published under `data/canonical`.
 
+Canonical games carry an ESPN-authoritative `season_phase`: `preseason`, `regular`,
+`play_in`, or `playoffs`. Raw and canonical history retain every phase, but future
+features, model training, signals, and bet execution must explicitly require
+`season_phase = 'regular'`.
+
+The historical and roster-aware rating direction is documented in
+[the NBA Elo rebuild plan](docs/elo-rebuild-plan.md).
+
 The project is pinned to standard CPython 3.14.6 and is managed only with
 [uv](https://docs.astral.sh/uv/):
 
@@ -23,9 +31,11 @@ Run the acceptance suite with:
 ```powershell
 uv run ruff format --check .
 uv run ruff check .
-uv run pyrefly check --python-interpreter-path .venv\Scripts\python.exe
+uv run pyrefly check
 uv run pytest
 ```
+
+The same locked checks run on Windows and Ubuntu in GitHub Actions.
 
 The 2017 scripts and `requirements.txt` below remain as legacy evidence and are not part
 of the uv environment.

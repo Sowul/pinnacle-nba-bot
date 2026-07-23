@@ -20,18 +20,25 @@ from nba_pipeline.models import (
     FetchError,
     ParseError,
     RawSnapshot,
+    SeasonPhase,
     SourceGame,
     canonical_team_id,
     league_date,
     parse_utc,
 )
 
-ESPN_PARSER_VERSION = "espn_scoreboard_v1"
-BREF_PARSER_VERSION = "bref_daily_boxscores_v1"
+ESPN_PARSER_VERSION = "espn_scoreboard_v2"
+BREF_PARSER_VERSION = "bref_daily_boxscores_v2"
 USER_AGENT = "pinnacle-nba-bot/0.1 (+local personal research)"
 
 _BREF_TEAM_RE = re.compile(r"^/teams/([^/]+)/")
 _BREF_EVENT_RE = re.compile(r"^/boxscores/(\d{9}[A-Z]{3})\.html$")
+_ESPN_SEASON_PHASES: dict[int, SeasonPhase] = {
+    1: "preseason",
+    2: "regular",
+    3: "playoffs",
+    5: "play_in",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +239,19 @@ def _espn_status(status: dict[str, Any]) -> tuple[str, str]:
     return source_status, "scheduled"
 
 
+def _espn_season_phase(value: object) -> SeasonPhase | None:
+    try:
+        season_type = int(str(value))
+    except ValueError as error:
+        raise ParseError(f"Invalid ESPN season type {value!r}") from error
+    if season_type == 4:
+        return None
+    try:
+        return _ESPN_SEASON_PHASES[season_type]
+    except KeyError as error:
+        raise ParseError(f"Unknown ESPN season type {season_type}") from error
+
+
 def parse_espn(snapshot: RawSnapshot) -> list[SourceGame]:
     try:
         payload = json.loads(Path(snapshot.payload_path).read_bytes())
@@ -244,7 +264,8 @@ def parse_espn(snapshot: RawSnapshot) -> list[SourceGame]:
     parsed = []
     for index, event in enumerate(events):
         try:
-            if int(event["season"]["type"]) not in {2, 3}:
+            season_phase = _espn_season_phase(event["season"]["type"])
+            if season_phase is None:
                 continue
             competition = event["competitions"][0]
             competitors = competition["competitors"]
@@ -271,6 +292,7 @@ def parse_espn(snapshot: RawSnapshot) -> list[SourceGame]:
                 retrieved_at_utc=snapshot.retrieved_at_utc,
                 requested_date=snapshot.requested_date,
                 game_date=league_date(scheduled),
+                season_phase=season_phase,
                 scheduled_start_utc=scheduled,
                 time_precision="minute",
                 source_status=source_status,
@@ -360,6 +382,7 @@ def parse_bref(snapshot: RawSnapshot) -> list[SourceGame]:
                 retrieved_at_utc=snapshot.retrieved_at_utc,
                 requested_date=snapshot.requested_date,
                 game_date=event_date,
+                season_phase=None,
                 scheduled_start_utc=None,
                 time_precision="date",
                 source_status=source_status,
