@@ -124,7 +124,9 @@ class SourceGame:
     retrieved_at_utc: datetime
     requested_date: date
     game_date: date
+    rescheduled_from_date: date | None
     season_phase: SeasonPhase | None
+    is_standings_game: bool | None
     scheduled_start_utc: datetime | None
     time_precision: str
     source_status: str
@@ -152,6 +154,7 @@ class CanonicalGame:
     league: str
     season_id: str
     season_phase: SeasonPhase
+    is_standings_game: bool
     game_date: date
     scheduled_start_utc: datetime | None
     time_precision: str

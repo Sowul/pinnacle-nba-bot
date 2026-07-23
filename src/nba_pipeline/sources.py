@@ -27,12 +27,30 @@ from nba_pipeline.models import (
     parse_utc,
 )
 
-ESPN_PARSER_VERSION = "espn_scoreboard_v2"
-BREF_PARSER_VERSION = "bref_daily_boxscores_v2"
+ESPN_PARSER_VERSION = "espn_scoreboard_v6"
+BREF_PARSER_VERSION = "bref_daily_boxscores_v3"
 USER_AGENT = "pinnacle-nba-bot/0.1 (+local personal research)"
 
 _BREF_TEAM_RE = re.compile(r"^/teams/([^/]+)/")
 _BREF_EVENT_RE = re.compile(r"^/boxscores/(\d{9}[A-Z]{3})\.html$")
+_ESPN_RESCHEDULED_FROM_RE = re.compile(
+    r"\brescheduled from ([A-Za-z]{3,9}) (\d{1,2})\b",
+    re.IGNORECASE,
+)
+_MONTH_NUMBERS = {
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+}
 _ESPN_SEASON_PHASES: dict[int, SeasonPhase] = {
     1: "preseason",
     2: "regular",
@@ -197,8 +215,12 @@ def collect_raw_date(
     data_dir: Path,
     requested_date: date,
     *,
+    sources: tuple[str, ...] = ("espn", "bref"),
     fetcher: Callable[..., FetchResult] = fetch_url,
 ) -> list[RawSnapshot]:
+    unsupported = set(sources) - {"espn", "bref"}
+    if unsupported:
+        raise ValueError(f"Unsupported sources: {', '.join(sorted(unsupported))}")
     espn_url = (
         "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
         f"?dates={requested_date:%Y%m%d}"
@@ -208,10 +230,12 @@ def collect_raw_date(
         f"?month={requested_date.month}&day={requested_date.day}&year={requested_date.year}"
     )
     snapshots = []
-    espn = fetcher(espn_url, ("application/json",))
-    snapshots.append(store_raw_snapshot(data_dir, "espn", requested_date, espn))
-    bref = fetcher(bref_url, ("text/html",))
-    snapshots.append(store_raw_snapshot(data_dir, "bref", requested_date, bref))
+    if "espn" in sources:
+        espn = fetcher(espn_url, ("application/json",))
+        snapshots.append(store_raw_snapshot(data_dir, "espn", requested_date, espn))
+    if "bref" in sources:
+        bref = fetcher(bref_url, ("text/html",))
+        snapshots.append(store_raw_snapshot(data_dir, "bref", requested_date, bref))
     return snapshots
 
 
@@ -252,6 +276,25 @@ def _espn_season_phase(value: object) -> SeasonPhase | None:
         raise ParseError(f"Unknown ESPN season type {season_type}") from error
 
 
+def _rescheduled_from_date(competition: dict[str, Any], game_date: date) -> date | None:
+    headlines = " ".join(
+        str(note.get("headline", ""))
+        for note in competition.get("notes", [])
+        if isinstance(note, dict)
+    )
+    match = _ESPN_RESCHEDULED_FROM_RE.search(headlines)
+    if match is None:
+        return None
+    try:
+        month = _MONTH_NUMBERS[match.group(1)[:3].lower()]
+        candidate = date(game_date.year, month, int(match.group(2)))
+    except (KeyError, ValueError) as error:
+        raise ParseError(f"Invalid ESPN reschedule note {match.group(0)!r}") from error
+    if candidate > game_date:
+        candidate = candidate.replace(year=candidate.year - 1)
+    return candidate
+
+
 def parse_espn(snapshot: RawSnapshot) -> list[SourceGame]:
     try:
         payload = json.loads(Path(snapshot.payload_path).read_bytes())
@@ -269,6 +312,13 @@ def parse_espn(snapshot: RawSnapshot) -> list[SourceGame]:
                 continue
             competition = event["competitions"][0]
             competitors = competition["competitors"]
+            competition_type = str(competition.get("type", {}).get("abbreviation", "")).upper()
+            if competition_type == "ALLSTAR":
+                continue
+            if season_phase == "preseason" and any(
+                competitor.get("team", {}).get("isActive") is False for competitor in competitors
+            ):
+                continue
             home = next(item for item in competitors if item["homeAway"] == "home")
             away = next(item for item in competitors if item["homeAway"] == "away")
             scheduled = parse_utc(event["date"])
@@ -278,6 +328,7 @@ def parse_espn(snapshot: RawSnapshot) -> list[SourceGame]:
             home_score = _score(home.get("score"))
             away_score = _score(away.get("score"))
             source_event_id = str(event["id"])
+            is_standings_game = season_phase == "regular" and competition_type != "CC"
         except (KeyError, IndexError, StopIteration, TypeError, ValueError) as error:
             raise ParseError(f"Malformed ESPN event at events[{index}]") from error
         if status == "final" and (home_score is None or away_score is None):
@@ -292,7 +343,12 @@ def parse_espn(snapshot: RawSnapshot) -> list[SourceGame]:
                 retrieved_at_utc=snapshot.retrieved_at_utc,
                 requested_date=snapshot.requested_date,
                 game_date=league_date(scheduled),
+                rescheduled_from_date=_rescheduled_from_date(
+                    competition,
+                    league_date(scheduled),
+                ),
                 season_phase=season_phase,
+                is_standings_game=is_standings_game,
                 scheduled_start_utc=scheduled,
                 time_precision="minute",
                 source_status=source_status,
@@ -382,7 +438,9 @@ def parse_bref(snapshot: RawSnapshot) -> list[SourceGame]:
                 retrieved_at_utc=snapshot.retrieved_at_utc,
                 requested_date=snapshot.requested_date,
                 game_date=event_date,
+                rescheduled_from_date=None,
                 season_phase=None,
+                is_standings_game=None,
                 scheduled_start_utc=None,
                 time_precision="date",
                 source_status=source_status,

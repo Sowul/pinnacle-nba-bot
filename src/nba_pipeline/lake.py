@@ -33,6 +33,8 @@ from nba_pipeline.sources import (
     parse_snapshot,
 )
 
+PARQUET_COMPRESSION = "ZSTD"
+
 _TABLE_FIELDS = {
     "source_games": [
         "source",
@@ -43,7 +45,9 @@ _TABLE_FIELDS = {
         "retrieved_at_utc",
         "requested_date",
         "game_date",
+        "rescheduled_from_date",
         "season_phase",
+        "is_standings_game",
         "scheduled_start_utc",
         "time_precision",
         "source_status",
@@ -62,6 +66,7 @@ _TABLE_FIELDS = {
         "league",
         "season_id",
         "season_phase",
+        "is_standings_game",
         "game_date",
         "scheduled_start_utc",
         "time_precision",
@@ -105,7 +110,9 @@ _TABLE_SCHEMAS = {
         retrieved_at_utc TIMESTAMPTZ NOT NULL,
         requested_date DATE NOT NULL,
         game_date DATE NOT NULL,
+        rescheduled_from_date DATE,
         season_phase VARCHAR,
+        is_standings_game BOOLEAN,
         scheduled_start_utc TIMESTAMPTZ,
         time_precision VARCHAR NOT NULL,
         source_status VARCHAR NOT NULL,
@@ -124,6 +131,7 @@ _TABLE_SCHEMAS = {
         league VARCHAR NOT NULL,
         season_id VARCHAR NOT NULL,
         season_phase VARCHAR NOT NULL,
+        is_standings_game BOOLEAN NOT NULL,
         game_date DATE NOT NULL,
         scheduled_start_utc TIMESTAMPTZ,
         time_precision VARCHAR NOT NULL,
@@ -169,6 +177,14 @@ _TABLE_ORDER = {
 _TIMESTAMP_FIELDS = {
     "source_games": {"retrieved_at_utc", "scheduled_start_utc"},
     "games": {"scheduled_start_utc"},
+}
+
+_STATUS_PRIORITY = {
+    "cancelled": 0,
+    "postponed": 1,
+    "scheduled": 2,
+    "in_progress": 3,
+    "final": 4,
 }
 
 
@@ -224,7 +240,7 @@ def _reconcile(
         ].append(observation)
 
     game_ids_by_match_key: dict[tuple[object, str, str], set[str]] = defaultdict(set)
-    latest_espn_by_game: dict[str, SourceGame] = {}
+    espn_events_by_game: dict[str, list[tuple[str, SourceGame]]] = defaultdict(list)
     for event_id, observations in sorted(espn_groups.items()):
         ordered = sorted(
             observations,
@@ -264,18 +280,91 @@ def _reconcile(
             )
         if latest.season_phase is None:
             raise ParseError(f"ESPN event {event_id} lacks a season phase")
+        standings_values = {item.is_standings_game for item in ordered}
+        if len(standings_values) != 1:
+            issues.append(
+                _issue(
+                    "ERROR",
+                    "espn_event_standings_flag_changed",
+                    f"ESPN event {event_id} changed standings classification",
+                    left=initial,
+                    right=latest,
+                    left_value=initial.is_standings_game,
+                    right_value=latest.is_standings_game,
+                )
+            )
+        if latest.is_standings_game is None:
+            raise ParseError(f"ESPN event {event_id} lacks a standings classification")
+        rescheduled_dates = {
+            item.rescheduled_from_date for item in ordered if item.rescheduled_from_date is not None
+        }
+        if len(rescheduled_dates) > 1:
+            issues.append(
+                _issue(
+                    "ERROR",
+                    "espn_event_reschedule_origin_changed",
+                    f"ESPN event {event_id} changed its reschedule origin",
+                    left=initial,
+                    right=latest,
+                    left_value=",".join(sorted(item.isoformat() for item in rescheduled_dates)),
+                )
+            )
+        rescheduled_from = next(iter(rescheduled_dates), None)
         game_id = canonical_game_id(
-            initial.game_date,
+            rescheduled_from or initial.game_date,
             initial.away_franchise_id,
             initial.home_franchise_id,
         )
+        espn_events_by_game[game_id].append((event_id, latest))
+        for observation in ordered:
+            game_ids_by_match_key[observation.match_key].add(game_id)
+            mappings.append(
+                SourceGameMap(
+                    source="espn",
+                    source_snapshot_sha256=observation.source_snapshot_sha256,
+                    source_record_locator=observation.source_record_locator,
+                    source_event_id=event_id,
+                    game_id=game_id,
+                    mapping_method=(
+                        "rescheduled_from" if rescheduled_from is not None else "source_id"
+                    ),
+                )
+            )
+
+    latest_espn_by_game: dict[str, SourceGame] = {}
+    for game_id, candidates in sorted(espn_events_by_game.items()):
+        event_id, latest = max(
+            candidates,
+            key=lambda item: (
+                _STATUS_PRIORITY[item[1].status],
+                item[1].retrieved_at_utc,
+                item[0],
+            ),
+        )
+        if latest.season_phase is None or latest.is_standings_game is None:
+            raise ParseError(f"ESPN event {event_id} lacks canonical classification")
         latest_espn_by_game[game_id] = latest
+        if len(candidates) > 1:
+            event_ids = ",".join(sorted(candidate[0] for candidate in candidates))
+            issues.append(
+                _issue(
+                    "WARN",
+                    "espn_rescheduled_event_merged",
+                    f"Canonical game {game_id} merges ESPN events {event_ids}",
+                    game_id=game_id,
+                    left=candidates[0][1],
+                    right=latest,
+                    left_value=event_ids,
+                    right_value=event_id,
+                )
+            )
         games.append(
             CanonicalGame(
                 game_id=game_id,
                 league="NBA",
                 season_id=season_id(latest.game_date),
                 season_phase=latest.season_phase,
+                is_standings_game=latest.is_standings_game,
                 game_date=latest.game_date,
                 scheduled_start_utc=latest.scheduled_start_utc,
                 time_precision=latest.time_precision,
@@ -287,18 +376,6 @@ def _reconcile(
                 primary_source_event_id=event_id,
             )
         )
-        for observation in ordered:
-            game_ids_by_match_key[observation.match_key].add(game_id)
-            mappings.append(
-                SourceGameMap(
-                    source="espn",
-                    source_snapshot_sha256=observation.source_snapshot_sha256,
-                    source_record_locator=observation.source_record_locator,
-                    source_event_id=event_id,
-                    game_id=game_id,
-                    mapping_method="source_id",
-                )
-            )
 
     bref_game_ids: dict[str, set[str]] = defaultdict(set)
     for event_id, observations in sorted(bref_groups.items()):
@@ -401,7 +478,7 @@ def _reconcile(
             if espn.status == "final":
                 issues.append(
                     _issue(
-                        "ERROR",
+                        "WARN" if espn.season_phase == "preseason" else "ERROR",
                         "missing_bref_final",
                         f"Final ESPN game {game_id} has no Basketball Reference match",
                         game_id=game_id,
@@ -513,6 +590,22 @@ def _sql_validation_issues(connection: duckdb.DuckDBPyConnection) -> list[Qualit
             "ESPN source game has an invalid season phase",
         ),
         (
+            "invalid_standings_phase",
+            """
+            SELECT game_id FROM games
+            WHERE is_standings_game AND season_phase != 'regular'
+            """,
+            "Only regular-season games may count in the standings",
+        ),
+        (
+            "missing_espn_standings_flag",
+            """
+            SELECT source_event_id FROM source_games
+            WHERE source = 'espn' AND is_standings_game IS NULL
+            """,
+            "ESPN source game lacks a standings classification",
+        ),
+        (
             "invalid_status",
             (
                 "SELECT game_id FROM games WHERE status NOT IN ("
@@ -605,6 +698,19 @@ def _quote_path(path: Path) -> str:
     return str(path.resolve()).replace("'", "''")
 
 
+def parquet_compressions(
+    connection: duckdb.DuckDBPyConnection,
+    path: Path,
+) -> set[str]:
+    return {
+        str(row[0]).upper()
+        for row in connection.execute(
+            "SELECT DISTINCT compression FROM parquet_metadata(?)",
+            [str(path.resolve())],
+        ).fetchall()
+    }
+
+
 def _write_tables(
     connection: duckdb.DuckDBPyConnection,
     destination: Path,
@@ -620,7 +726,7 @@ def _write_tables(
                 SELECT * FROM {name}
                 ORDER BY {_TABLE_ORDER[name]}
             ) TO '{_quote_path(output)}'
-            (FORMAT PARQUET, COMPRESSION ZSTD)
+            (FORMAT PARQUET, COMPRESSION {PARQUET_COMPRESSION})
             """
         )
         hashes[name] = _row_hash(rows)
@@ -788,6 +894,14 @@ def check_lake(data_dir: Path) -> dict[str, Any]:
     connection.execute("SET TimeZone = 'UTC'")
     try:
         rows_by_table = {name: _parquet_rows(connection, name, build_dir) for name in _TABLE_FIELDS}
+        for name, rows in rows_by_table.items():
+            if rows:
+                path = build_dir / f"{name}.parquet"
+                compressions = parquet_compressions(connection, path)
+                if compressions != {PARQUET_COMPRESSION}:
+                    raise ParseError(
+                        f"Canonical table {name} uses Parquet compression {sorted(compressions)}"
+                    )
         for name in ("source_games", "games", "source_game_map"):
             path = build_dir / f"{name}.parquet"
             connection.execute(

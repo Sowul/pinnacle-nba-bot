@@ -10,13 +10,23 @@ from urllib.error import HTTPError
 import duckdb
 import pytest
 
-from nba_pipeline.lake import check_lake, rebuild_lake
+from nba_pipeline.lake import (
+    PARQUET_COMPRESSION,
+    check_lake,
+    parquet_compressions,
+    rebuild_lake,
+)
 from nba_pipeline.models import (
     FetchError,
     ParseError,
     QualityError,
     canonical_team_id,
     league_date,
+)
+from nba_pipeline.operations import (
+    backfill_lake,
+    daily_collection_dates,
+    write_coverage,
 )
 from nba_pipeline.sources import (
     FetchResult,
@@ -35,6 +45,10 @@ def _espn(
     state: str = "post",
     completed: bool = True,
     season_type: int = 2,
+    competition_type: str = "STD",
+    away_abbreviation: str = "HOU",
+    away_active: bool = True,
+    note: str | None = None,
     home_score: int | None = 125,
     away_score: int | None = 124,
 ) -> bytes:
@@ -53,6 +67,8 @@ def _espn(
                 },
                 "competitions": [
                     {
+                        "type": {"abbreviation": competition_type},
+                        "notes": [] if note is None else [{"headline": note}],
                         "competitors": [
                             {
                                 "homeAway": "home",
@@ -66,11 +82,12 @@ def _espn(
                                 "homeAway": "away",
                                 "score": "" if away_score is None else str(away_score),
                                 "team": {
-                                    "abbreviation": "HOU",
+                                    "abbreviation": away_abbreviation,
                                     "displayName": "Houston Rockets",
+                                    "isActive": away_active,
                                 },
                             },
-                        ]
+                        ],
                     }
                 ],
             }
@@ -147,7 +164,14 @@ def _current_game(data_dir: Path) -> tuple[Any, ...]:
     try:
         result = connection.execute(
             """
-            SELECT game_id, game_date, season_phase, status, home_score, away_score
+            SELECT
+                game_id,
+                game_date,
+                season_phase,
+                is_standings_game,
+                status,
+                home_score,
+                away_score
             FROM read_parquet(?)
             """,
             [str(games)],
@@ -174,10 +198,25 @@ def test_build_is_reconciled_idempotent_and_checkable(tmp_path: Path) -> None:
         "nba:20251021:HOU@OKC",
         date(2025, 10, 21),
         "regular",
+        True,
         "final",
         125,
         124,
     )
+    build_dir = (
+        tmp_path
+        / "canonical"
+        / json.loads((tmp_path / "canonical" / "current.json").read_text())["build_path"]
+    )
+    connection = duckdb.connect(":memory:")
+    try:
+        for table in ("source_games", "games", "source_game_map"):
+            assert parquet_compressions(
+                connection,
+                build_dir / f"{table}.parquet",
+            ) == {PARQUET_COMPRESSION}
+    finally:
+        connection.close()
 
 
 def test_reschedule_keeps_initial_canonical_identity(tmp_path: Path) -> None:
@@ -212,12 +251,62 @@ def test_reschedule_keeps_initial_canonical_identity(tmp_path: Path) -> None:
 
     rebuild_lake(tmp_path)
 
-    assert _current_game(tmp_path)[:4] == (
+    assert _current_game(tmp_path)[:5] == (
         "nba:20251021:HOU@OKC",
         date(2025, 10, 22),
         "regular",
+        True,
         "final",
     )
+
+
+def test_replacement_event_id_merges_from_reschedule_note(tmp_path: Path) -> None:
+    _store(
+        tmp_path,
+        "espn",
+        date(2025, 1, 11),
+        _espn(
+            event_id="original",
+            start="2025-01-12T03:30Z",
+            status_name="STATUS_POSTPONED",
+            state="pre",
+            completed=False,
+            home_score=None,
+            away_score=None,
+        ),
+        datetime(2025, 1, 12, tzinfo=UTC),
+    )
+    _store(
+        tmp_path,
+        "espn",
+        date(2025, 3, 17),
+        _espn(
+            event_id="replacement",
+            start="2025-03-18T02:30Z",
+            note="Rescheduled from Jan 11",
+        ),
+        datetime(2025, 3, 18, tzinfo=UTC),
+    )
+    _store(
+        tmp_path,
+        "bref",
+        date(2025, 3, 17),
+        _bref(event_id="202503170OKC"),
+        datetime(2025, 3, 18, tzinfo=UTC),
+    )
+
+    result = rebuild_lake(tmp_path)
+
+    assert result["row_counts"]["games"] == 1
+    assert result["row_counts"]["quality_issues"] == 1
+    assert _current_game(tmp_path)[:5] == (
+        "nba:20250111:HOU@OKC",
+        date(2025, 3, 17),
+        "regular",
+        True,
+        "final",
+    )
+    check_lake(tmp_path)
 
 
 def test_espn_status_normalization_and_duplicate_raw_snapshot(tmp_path: Path) -> None:
@@ -302,6 +391,107 @@ def test_espn_season_phase(
     )
 
     assert parse_espn(snapshot)[0].season_phase == expected_phase
+
+
+def test_nba_cup_championship_is_regular_but_not_a_standings_game(
+    tmp_path: Path,
+) -> None:
+    snapshot = store_raw_snapshot(
+        tmp_path,
+        "espn",
+        date(2024, 12, 17),
+        FetchResult(
+            "https://example.test",
+            200,
+            "application/json",
+            _espn(
+                start="2024-12-18T01:30Z",
+                competition_type="CC",
+            ),
+        ),
+    )
+
+    game = parse_espn(snapshot)[0]
+    assert game.season_phase == "regular"
+    assert game.is_standings_game is False
+
+
+def test_inactive_non_nba_preseason_opponent_is_preserved_raw_but_not_canonicalized(
+    tmp_path: Path,
+) -> None:
+    snapshot = store_raw_snapshot(
+        tmp_path,
+        "espn",
+        date(2024, 10, 4),
+        FetchResult(
+            "https://example.test",
+            200,
+            "application/json",
+            _espn(
+                season_type=1,
+                away_abbreviation="NZL",
+                away_active=False,
+            ),
+        ),
+    )
+
+    assert parse_espn(snapshot) == []
+    assert Path(snapshot.payload_path).is_file()
+
+
+def test_all_star_event_is_preserved_raw_but_not_canonicalized(
+    tmp_path: Path,
+) -> None:
+    snapshot = store_raw_snapshot(
+        tmp_path,
+        "espn",
+        date(2025, 2, 16),
+        FetchResult(
+            "https://example.test",
+            200,
+            "application/json",
+            _espn(
+                competition_type="ALLSTAR",
+                away_abbreviation="CHK",
+                away_active=False,
+            ),
+        ),
+    )
+
+    assert parse_espn(snapshot) == []
+    assert Path(snapshot.payload_path).is_file()
+
+
+def test_missing_bref_is_warning_only_for_preseason(tmp_path: Path) -> None:
+    _store(
+        tmp_path,
+        "espn",
+        date(2025, 10, 21),
+        _espn(season_type=1),
+        datetime(2025, 10, 22, tzinfo=UTC),
+    )
+
+    preseason = rebuild_lake(tmp_path)
+
+    assert preseason["row_counts"]["quality_issues"] == 1
+    check_lake(tmp_path)
+
+    playoffs = tmp_path / "playoffs"
+    _store(
+        playoffs,
+        "espn",
+        date(2026, 6, 13),
+        _espn(
+            start="2026-06-13T23:30Z",
+            season_type=3,
+        ),
+        datetime(2026, 6, 14, tzinfo=UTC),
+    )
+
+    with pytest.raises(QualityError) as error:
+        rebuild_lake(playoffs)
+
+    assert {issue.issue_code for issue in error.value.issues} == {"missing_bref_final"}
 
 
 def test_all_current_team_aliases_and_eastern_date_boundary() -> None:
@@ -539,3 +729,121 @@ def test_fetch_retries_5xx_and_rejects_empty_response() -> None:
             ("application/json",),
             opener=lambda *_args, **_kwargs: Response(b""),
         )
+
+
+def test_backfill_resumes_and_refresh_reuses_identical_raw(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def fetcher(url: str, _content_types: tuple[str, ...]) -> FetchResult:
+        calls.append(url)
+        if "espn.com" in url:
+            return FetchResult(url, 200, "application/json", _espn())
+        return FetchResult(url, 200, "text/html", _bref())
+
+    requested_date = date(2025, 10, 21)
+    first = backfill_lake(
+        tmp_path,
+        requested_date,
+        requested_date,
+        delay_seconds=0,
+        fetcher=fetcher,
+        sleeper=lambda _seconds: None,
+    )
+    first_calls = len(calls)
+    second = backfill_lake(
+        tmp_path,
+        requested_date,
+        requested_date,
+        delay_seconds=0,
+        fetcher=fetcher,
+        sleeper=lambda _seconds: None,
+    )
+    second_calls = len(calls)
+    refreshed = backfill_lake(
+        tmp_path,
+        requested_date,
+        requested_date,
+        refresh=True,
+        delay_seconds=0,
+        fetcher=fetcher,
+        sleeper=lambda _seconds: None,
+    )
+
+    assert first_calls == second_calls == 2
+    assert len(calls) == 4
+    assert first["fetched_dates"] == [requested_date.isoformat()]
+    assert second["skipped_dates"] == [requested_date.isoformat()]
+    assert refreshed["collected_snapshots"] == 2
+    assert first["build_id"] == second["build_id"] == refreshed["build_id"]
+    assert len(list((tmp_path / "raw").glob("*/*/*.meta.json"))) == 2
+
+
+def test_coverage_is_a_zstd_parquet_with_phase_and_source_counts(
+    tmp_path: Path,
+) -> None:
+    _valid_lake(tmp_path)
+
+    summary = write_coverage(tmp_path, "2025-26")
+    output = Path(summary["parquet_path"])
+    connection = duckdb.connect(":memory:")
+    try:
+        row = connection.execute(
+            """
+            SELECT
+                sources_complete,
+                canonical_games,
+                regular_games,
+                standings_games,
+                unresolved_games
+            FROM read_parquet(?)
+            WHERE game_date = DATE '2025-10-21'
+            """,
+            [str(output)],
+        ).fetchone()
+        assert row == (True, 1, 1, 1, 0)
+        assert parquet_compressions(connection, output) == {PARQUET_COMPRESSION}
+    finally:
+        connection.close()
+
+    assert summary["parquet_compression"] == "ZSTD"
+    assert summary["regular_games"] == 1
+    assert summary["standings_games"] == 1
+
+
+def test_daily_dates_include_correction_window_and_unresolved_games(
+    tmp_path: Path,
+) -> None:
+    requested_date = date(2025, 10, 21)
+    retrieved_at = datetime(2025, 10, 21, 12, tzinfo=UTC)
+    _store(
+        tmp_path,
+        "espn",
+        requested_date,
+        _espn(
+            status_name="STATUS_SCHEDULED",
+            state="pre",
+            completed=False,
+            home_score=None,
+            away_score=None,
+        ),
+        retrieved_at,
+    )
+    _store(
+        tmp_path,
+        "bref",
+        requested_date,
+        _bref(home_score=None, away_score=None),
+        retrieved_at,
+    )
+    rebuild_lake(tmp_path)
+
+    assert daily_collection_dates(
+        tmp_path,
+        now_utc=datetime(2025, 10, 25, 2, tzinfo=UTC),
+        correction_days=2,
+    ) == [
+        date(2025, 10, 21),
+        date(2025, 10, 22),
+        date(2025, 10, 23),
+        date(2025, 10, 24),
+    ]
