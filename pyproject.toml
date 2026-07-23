@@ -1,0 +1,60 @@
+[project]
+name = "pinnacle-nba-bot"
+version = "0.1.0"
+description = "Reproducible local NBA schedule and results data lake"
+readme = "README.md"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "beautifulsoup4>=4.15.0",
+    "duckdb>=1.5.5",
+    "tzdata>=2026.3",
+]
+
+[project.scripts]
+nba-pipeline = "nba_pipeline.cli:main"
+
+[dependency-groups]
+dev = [
+    "pyrefly>=1.1.1",
+    "pytest>=9.1.1",
+    "ruff>=0.15.22",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.31,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "nba_pipeline"
+
+[tool.ruff]
+extend-exclude = [
+    "algo_nba_bot.py",
+    "get_todays_games.py",
+    "teams.py",
+    "tools",
+    "tests/test_archive_manifest.py",
+    "update_sheet.py",
+]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "RUF", "S", "SIM", "UP"]
+ignore = [
+    "S310", # Source URLs are fixed HTTPS endpoints, not user-provided URLs.
+    "S608", # SQL identifiers and Parquet paths are internal constants or escaped local paths.
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_nba_pipeline.py" = ["S101"]
+
+[tool.pyrefly]
+project-includes = ["src/nba_pipeline", "tests/test_nba_pipeline.py"]
+search-path = ["src"]
+python-version = "3.14"
+
+[tool.pytest.ini_options]
+addopts = "-q"
+pythonpath = ["."]
+testpaths = ["tests"]
